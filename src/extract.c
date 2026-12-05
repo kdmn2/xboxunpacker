@@ -15,6 +15,7 @@ typedef struct {
     uint64_t image_size;
     Dest *dest;
     const ExtractCtx *ctx;
+    const char *dest_name;
     uint64_t written;
     char *buffer;
 } IsoWriteCtx;
@@ -23,6 +24,7 @@ static int write_file(IsoWriteCtx *w, const XdvdfsItem *item, XErr *err)
 {
     uint64_t left = item->size;
     uint64_t offset = item->offset;
+    uint64_t file_done = 0;
     int fd = -1;
     int rc = -1;
 
@@ -42,7 +44,30 @@ static int write_file(IsoWriteCtx *w, const XdvdfsItem *item, XErr *err)
             goto done;
         offset += want;
         left -= want;
+        file_done += want;
         w->written += want;
+        {
+            char got[32];
+
+            if (item->size > 0) {
+                char total[32];
+                unsigned int pct = (unsigned int)
+                    (((double)file_done * 100.0) / (double)item->size);
+
+                if (pct > 100)
+                    pct = 100;
+                progress_tick(w->ctx->progress,
+                              "Extracting %s/%s: %s / %s (%u%%)",
+                              w->dest_name, item->path,
+                              format_size(file_done, got, sizeof(got)),
+                              format_size(item->size, total, sizeof(total)),
+                              pct);
+            } else {
+                progress_tick(w->ctx->progress, "Extracting %s/%s: %s",
+                              w->dest_name, item->path,
+                              format_size(file_done, got, sizeof(got)));
+            }
+        }
         if (g_interrupted) {
             xerr_set(err, "interrupted");
             goto done;
@@ -63,13 +88,13 @@ static int iso_visit(void *opaque, const XdvdfsItem *item, XErr *err)
         return -1;
     }
     if (item->is_dir) {
-        if (w->ctx->verbose && !w->ctx->quiet)
-            fprintf(stderr, "  mkdir %s\n", item->path);
+        if (w->ctx->verbose)
+            progress_note(w->ctx->progress, "  mkdir %s", item->path);
         return dest_mkdir_p(w->dest, item->path, err);
     }
-    if (w->ctx->verbose && !w->ctx->quiet)
-        fprintf(stderr, "  file  %s (%llu bytes)\n", item->path,
-                (unsigned long long)item->size);
+    if (w->ctx->verbose)
+        progress_note(w->ctx->progress, "  file  %s (%llu bytes)",
+                      item->path, (unsigned long long)item->size);
     return write_file(w, item, err);
 }
 
@@ -100,9 +125,11 @@ int extract_iso_fd(int fd, uint64_t image_size, const char *dest_name,
     write_ctx.image_size = image_size;
     write_ctx.dest = &dest;
     write_ctx.ctx = ctx;
+    write_ctx.dest_name = dest_name;
     write_ctx.buffer = xmalloc(XU_IO_BUFFER);
 
     rc = xdvdfs_walk(image, iso_visit, &write_ctx, err);
+    progress_finish(ctx->progress);
 
     free(write_ctx.buffer);
     xdvdfs_close(image);

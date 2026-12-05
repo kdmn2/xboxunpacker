@@ -226,6 +226,50 @@ class CliTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assert_tree(os.path.join(out, "game"), files)
 
+    def test_progress_default_and_verbose_phase_statuses(self):
+        iso = self.path("game.iso")
+        fixture.build(iso, {"default.xbe": b"X"})
+        out = self.path("out")
+        proc = run("-a", "-o", out, iso)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Scanning", proc.stderr)
+        self.assertIn("Scan complete:", proc.stderr)
+        self.assertIn("Complete:", proc.stderr)
+        out2 = self.path("out-verbose")
+        proc = run("-a", "-v", "-o", out2, iso)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Extracting", proc.stderr)
+        self.assertIn("done:", proc.stderr)
+
+    def test_progress_zip_spool_reports_bytes_and_percent(self):
+        iso = self.path("disc.iso")
+        fixture.build(iso, {"default.xbe": b"X" * 2048})
+        archive = self.path("disc.zip")
+        mkarchive("zip", archive, [("disc.iso", iso)])
+        out = self.path("out")
+        proc = run("-a", "-v", "-o", out, archive)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Inspecting archive", proc.stderr)
+        self.assertIn("Spooling", proc.stderr)
+        self.assertIn("%", proc.stderr)
+
+    def test_progress_quiet_and_list_stdout_is_clean(self):
+        iso = self.path("game.iso")
+        fixture.build(iso, {"default.xbe": b"X"})
+        out = self.path("out")
+        proc = run("-a", "-q", "-o", out, iso)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("Scanning", proc.stderr)
+        self.assertNotIn("Complete:", proc.stderr)
+        self.assertNotIn("Extracting", proc.stderr)
+
+        proc = run("--list", iso)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.startswith("[ISO] "), proc.stdout)
+        self.assertIn(iso, proc.stdout)
+        self.assertNotIn("Scanning", proc.stdout)
+        self.assertNotIn("Complete:", proc.stdout)
+
     def test_skip_plus_failure_returns_nonzero(self):
         good = self.path("good.iso")
         bad = self.path("bad.iso")

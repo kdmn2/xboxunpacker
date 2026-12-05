@@ -5,12 +5,14 @@
 #include <stdint.h>
 
 #include "safefs.h"
+#include "util.h"
 
 typedef struct {
     int parent_fd;
     const char *parent_path;
     const char *temp_dir;
     ExistPolicy existing;
+    Progress *progress;
     bool verbose;
     bool quiet;
     uint64_t max_entries;

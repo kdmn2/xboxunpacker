@@ -19,7 +19,7 @@ typedef struct {
 } ArchiveInfo;
 
 int archive_inspect(const Candidate *candidate, ArchiveInfo *info,
-                    XErr *err);
+                    Progress *progress, XErr *err);
 void archive_info_free(ArchiveInfo *info);
 
 int archive_extract(const Candidate *candidate, const ExtractCtx *ctx,

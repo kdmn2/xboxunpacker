@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 volatile sig_atomic_t g_interrupted = 0;
@@ -166,6 +167,117 @@ const char *format_size(uint64_t bytes, char *buf, size_t cap)
     else
         (void)snprintf(buf, cap, "%.1f %s", value, units[unit]);
     return buf;
+}
+
+static double progress_now(void)
+{
+    struct timespec ts;
+
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
+}
+
+static void progress_sanitize(char *text)
+{
+    unsigned char *p = (unsigned char *)text;
+
+    while (*p != '\0') {
+        if ((*p < 0x20 && *p != '\t') || *p == 0x7f)
+            *p = '?';
+        p++;
+    }
+}
+
+static void progress_vemit(Progress *progress, bool force, const char *fmt,
+                           va_list ap)
+{
+    char line[4096];
+    double now;
+
+    if (progress == NULL || !progress->enabled)
+        return;
+    now = progress_now();
+    if (!force && now - progress->last_tick < 1.0)
+        return;
+    progress->last_tick = now;
+    (void)vsnprintf(line, sizeof(line), fmt, ap);
+    progress_sanitize(line);
+    if (progress->tty) {
+        (void)fprintf(stderr, "\r%s\x1b[K", line);
+        progress->line_active = true;
+    } else {
+        (void)fprintf(stderr, "%s\n", line);
+    }
+    (void)fflush(stderr);
+}
+
+void progress_init(Progress *progress, bool quiet, bool verbose)
+{
+    double now = progress_now();
+
+    memset(progress, 0, sizeof(*progress));
+    progress->enabled = !quiet;
+    progress->verbose = verbose;
+    progress->tty = isatty(STDERR_FILENO) != 0;
+    progress->started = now;
+    progress->last_tick = now;
+}
+
+void progress_note(Progress *progress, const char *fmt, ...)
+{
+    char line[4096];
+    va_list ap;
+
+    if (progress == NULL || !progress->enabled)
+        return;
+    if (progress->line_active) {
+        (void)fputc('\n', stderr);
+        progress->line_active = false;
+    }
+    va_start(ap, fmt);
+    (void)vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    progress_sanitize(line);
+    (void)fprintf(stderr, "%s\n", line);
+    (void)fflush(stderr);
+    /* A note counts as recent output; avoid an immediate duplicate tick. */
+    progress->last_tick = progress_now();
+}
+
+void progress_tick(Progress *progress, const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    progress_vemit(progress, false, fmt, ap);
+    va_end(ap);
+}
+
+void progress_tick_now(Progress *progress, const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    progress_vemit(progress, true, fmt, ap);
+    va_end(ap);
+}
+
+void progress_finish(Progress *progress)
+{
+    if (progress == NULL || !progress->enabled)
+        return;
+    if (progress->line_active) {
+        (void)fputc('\n', stderr);
+        progress->line_active = false;
+        (void)fflush(stderr);
+    }
+}
+
+double progress_elapsed(const Progress *progress)
+{
+    if (progress == NULL)
+        return 0.0;
+    return progress_now() - progress->started;
 }
 
 static int io_error(XErr *err, const char *what)

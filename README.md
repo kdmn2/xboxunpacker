@@ -56,6 +56,12 @@ review what would happen.
 `PATH` may name an ISO image, an archive, or a directory. A directory is walked
 recursively unless `--no-recursive` is used.
 
+Progress and status messages are written to stderr, so stdout stays clean for
+`--list` and `--dry-run` output. Scanning, inspection, spooling and extraction
+phases report their current state; byte counters and percentages are throttled
+to about one update per second (and update a single line on a terminal).
+`--verbose` adds per-file detail, while `--quiet` suppresses all status output.
+
 ### Examples
 
 ```sh

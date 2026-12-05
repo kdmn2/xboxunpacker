@@ -39,6 +39,44 @@ bool parse_uint64(const char *text, uint64_t *out);
 /* Human-readable byte count. Buffer must be at least 32 bytes. */
 const char *format_size(uint64_t bytes, char *buf, size_t cap);
 
+/*
+ * Lightweight progress reporting for long scans and extractions.
+ *
+ * All output goes to stderr.  Notes are immediate phase changes; ticks are
+ * throttled to at most once per second.  When stderr is a terminal, ticks
+ * update a single carriage-return line; otherwise each tick is a new line.
+ * Control characters in messages are replaced so unusual file names cannot
+ * inject terminal escapes.
+ */
+typedef struct {
+    bool enabled;
+    bool verbose;
+    bool tty;
+    bool line_active;
+    double started;
+    double last_tick;
+} Progress;
+
+void progress_init(Progress *progress, bool quiet, bool verbose);
+void progress_note(Progress *progress, const char *fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+void progress_tick(Progress *progress, const char *fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+/* Like progress_tick(), but ignores the one-second throttle. */
+void progress_tick_now(Progress *progress, const char *fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+void progress_finish(Progress *progress);
+double progress_elapsed(const Progress *progress);
+
 /* Retrying I/O helpers. Return 0 on success, -1 on error/EINTR/interrupt. */
 int xread_full(int fd, void *buf, size_t len, uint64_t offset, XErr *err);
 int xwrite_full(int fd, const void *buf, size_t len, XErr *err);

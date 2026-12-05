@@ -189,7 +189,8 @@ void archive_info_free(ArchiveInfo *info)
     memset(info, 0, sizeof(*info));
 }
 
-int archive_inspect(const Candidate *candidate, ArchiveInfo *info, XErr *err)
+int archive_inspect(const Candidate *candidate, ArchiveInfo *info,
+                    Progress *progress, XErr *err)
 {
     struct archive *a;
     struct archive_entry *entry;
@@ -229,6 +230,8 @@ int archive_inspect(const Candidate *candidate, ArchiveInfo *info, XErr *err)
             archive_info_free(info);
             return -1;
         }
+        progress_tick(progress, "Inspecting %s: %llu entries read",
+                      candidate->path, (unsigned long long)entry_count);
         {
             const char *raw = entry_path(entry);
             char path[XU_MAX_PATH];
@@ -344,8 +347,8 @@ static int make_temp_fd(const char *dir, int *fd_out, XErr *err)
 }
 
 static int spool_entry(struct archive *a, struct archive_entry *entry,
-                       const ExtractCtx *ctx, int *fd_out, uint64_t *size_out,
-                       XErr *err)
+                       const ExtractCtx *ctx, const char *member_path,
+                       int *fd_out, uint64_t *size_out, XErr *err)
 {
     const char *dir = ctx->temp_dir != NULL ? ctx->temp_dir : ctx->parent_path;
     int fd;
@@ -354,6 +357,7 @@ static int spool_entry(struct archive *a, struct archive_entry *entry,
     bool limit_set = limit != 0;
     la_int64_t declared = archive_entry_size(entry);
     bool size_set = archive_entry_size_is_set(entry);
+    bool first_tick = true;
 
     if (size_set && declared > 0 &&
         check_free_space(dir, (uint64_t)declared, err) != 0)
@@ -371,11 +375,13 @@ static int spool_entry(struct archive *a, struct archive_entry *entry,
             break;
         if (rc != ARCHIVE_OK) {
             set_archive_error(err, a, "cannot read ISO member data");
+            progress_finish(ctx->progress);
             close(fd);
             return -1;
         }
         if (offset < 0) {
             xerr_set(err, "archive member has a negative data offset");
+            progress_finish(ctx->progress);
             close(fd);
             return -1;
         }
@@ -385,17 +391,55 @@ static int spool_entry(struct archive *a, struct archive_entry *entry,
             ((uint64_t)offset > limit ||
              (uint64_t)len > limit - (uint64_t)offset)) {
             xerr_set(err, "embedded ISO exceeds the configured size limit");
+            progress_finish(ctx->progress);
             close(fd);
             return -1;
         }
         if (xpwrite_full(fd, buf, len, (uint64_t)offset, err) != 0) {
+            progress_finish(ctx->progress);
             close(fd);
             return -1;
         }
         if ((uint64_t)offset + len > max_end)
             max_end = (uint64_t)offset + len;
+        {
+            char got[32];
+            char total[32];
+
+            if (declared > 0) {
+                unsigned int pct = (unsigned int)
+                    (((double)max_end * 100.0) / (double)declared);
+                if (pct > 100)
+                    pct = 100;
+                if (first_tick) {
+                    progress_tick_now(ctx->progress,
+                                      "Spooling %s: %s / %s (%u%%)",
+                                      member_path,
+                                      format_size(max_end, got, sizeof(got)),
+                                      format_size((uint64_t)declared, total,
+                                                  sizeof(total)),
+                                      pct);
+                } else {
+                    progress_tick(ctx->progress,
+                                  "Spooling %s: %s / %s (%u%%)", member_path,
+                                  format_size(max_end, got, sizeof(got)),
+                                  format_size((uint64_t)declared, total,
+                                              sizeof(total)),
+                                  pct);
+                }
+            } else if (first_tick) {
+                progress_tick_now(ctx->progress, "Spooling %s: %s",
+                                  member_path,
+                                  format_size(max_end, got, sizeof(got)));
+            } else {
+                progress_tick(ctx->progress, "Spooling %s: %s", member_path,
+                              format_size(max_end, got, sizeof(got)));
+            }
+            first_tick = false;
+        }
         if (g_interrupted) {
             xerr_set(err, "interrupted");
+            progress_finish(ctx->progress);
             close(fd);
             return -1;
         }
@@ -404,14 +448,26 @@ static int spool_entry(struct archive *a, struct archive_entry *entry,
         xerr_set(err, "archive member is truncated (expected %lld bytes, got "
                       "%llu)",
                  (long long)declared, (unsigned long long)max_end);
+        progress_finish(ctx->progress);
         close(fd);
         return -1;
     }
     if (ftruncate(fd, (off_t)max_end) != 0) {
         xerr_set(err, "cannot finalize temporary ISO: %s", strerror(errno));
+        progress_finish(ctx->progress);
         close(fd);
         return -1;
     }
+    if (declared > 0) {
+        char got[32];
+        char total[32];
+
+        progress_tick_now(ctx->progress, "Spooling %s: %s / %s (100%%)",
+                          member_path, format_size(max_end, got, sizeof(got)),
+                          format_size((uint64_t)declared, total,
+                                      sizeof(total)));
+    }
+    progress_finish(ctx->progress);
     *fd_out = fd;
     *size_out = max_end;
     return 0;
@@ -462,7 +518,20 @@ static int extract_archived_isos(const Candidate *candidate,
             any_failed = true;
             break;
         }
-        if (spool_entry(a, entry, ctx, &fd, &size, err) != 0) {
+        {
+            la_int64_t declared = archive_entry_size(entry);
+            bool size_set = archive_entry_size_is_set(entry);
+            char sizebuf[32];
+
+            if (size_set && declared >= 0) {
+                progress_note(ctx->progress, "Spooling %s (%s) ...", norm,
+                              format_size((uint64_t)declared, sizebuf,
+                                          sizeof(sizebuf)));
+            } else {
+                progress_note(ctx->progress, "Spooling %s ...", norm);
+            }
+        }
+        if (spool_entry(a, entry, ctx, norm, &fd, &size, err) != 0) {
             any_failed = true;
             break;
         }
@@ -471,8 +540,13 @@ static int extract_archived_isos(const Candidate *candidate,
             any_failed = true;
             break;
         }
-        if (ctx->verbose && !ctx->quiet)
-            fprintf(stderr, "extracting ISO member %s -> %s\n", norm, name);
+        {
+            char sizebuf[32];
+
+            progress_note(ctx->progress, "Extracting %s -> %s (%s) ...", norm,
+                          name,
+                          format_size(size, sizebuf, sizeof(sizebuf)));
+        }
         erc = extract_iso_fd(fd, size, name, ctx, err);
         close(fd);
         processed++;
@@ -533,11 +607,13 @@ static int write_loose_file(struct archive *a, struct archive_entry *entry,
             break;
         if (rc != ARCHIVE_OK) {
             set_archive_error(err, a, "cannot read archive file data");
+            progress_finish(ctx->progress);
             dest_finish_file(fd);
             return -1;
         }
         if (offset < 0) {
             xerr_set(err, "archive file has a negative data offset");
+            progress_finish(ctx->progress);
             dest_finish_file(fd);
             return -1;
         }
@@ -549,17 +625,40 @@ static int write_loose_file(struct archive *a, struct archive_entry *entry,
              (uint64_t)len >
                  ctx->max_total_bytes - *written - (uint64_t)offset)) {
             xerr_set(err, "extracted data exceeds the configured size limit");
+            progress_finish(ctx->progress);
             dest_finish_file(fd);
             return -1;
         }
         if (xpwrite_full(fd, buf, len, (uint64_t)offset, err) != 0) {
+            progress_finish(ctx->progress);
             dest_finish_file(fd);
             return -1;
         }
         if ((uint64_t)offset + len > max_end)
             max_end = (uint64_t)offset + len;
+        {
+            char got[32];
+
+            if (declared > 0) {
+                char total[32];
+                unsigned int pct = (unsigned int)
+                    (((double)max_end * 100.0) / (double)declared);
+
+                if (pct > 100)
+                    pct = 100;
+                progress_tick(ctx->progress,
+                              "Extracting %s: %s / %s (%u%%)", path,
+                              format_size(max_end, got, sizeof(got)),
+                              format_size((uint64_t)declared, total,
+                                          sizeof(total)), pct);
+            } else {
+                progress_tick(ctx->progress, "Extracting %s: %s", path,
+                              format_size(max_end, got, sizeof(got)));
+            }
+        }
         if (g_interrupted) {
             xerr_set(err, "interrupted");
+            progress_finish(ctx->progress);
             dest_finish_file(fd);
             return -1;
         }
@@ -569,6 +668,7 @@ static int write_loose_file(struct archive *a, struct archive_entry *entry,
             xerr_set(err, "archive member is truncated (expected %lld bytes, "
                           "got %llu)",
                      (long long)declared, (unsigned long long)max_end);
+            progress_finish(ctx->progress);
             dest_finish_file(fd);
             return -1;
         }
@@ -576,6 +676,7 @@ static int write_loose_file(struct archive *a, struct archive_entry *entry,
     }
     if (ftruncate(fd, (off_t)max_end) != 0) {
         xerr_set(err, "cannot finalize extracted file: %s", strerror(errno));
+        progress_finish(ctx->progress);
         dest_finish_file(fd);
         return -1;
     }
@@ -606,8 +707,11 @@ static int extract_loose(const Candidate *candidate, const ArchiveInfo *info,
     if (dres == DEST_FAILED)
         return -1;
 
+    progress_note(ctx->progress, "Extracting archive %s -> %s ...",
+                  candidate->path, name);
     a = open_archive(candidate, err);
     if (a == NULL) {
+        progress_finish(ctx->progress);
         dest_cleanup(&dest);
         return -1;
     }
@@ -661,24 +765,24 @@ static int extract_loose(const Candidate *candidate, const ArchiveInfo *info,
             continue;
         }
         if (type == AE_IFLNK || archive_entry_hardlink(entry) != NULL) {
-            if (!ctx->quiet)
-                fprintf(stderr, "warning: skipping link entry '%s'\n", norm);
+            progress_note(ctx->progress, "warning: skipping link entry '%s'",
+                          norm);
             continue;
         }
         if (type != AE_IFREG && type != 0) {
-            if (!ctx->quiet)
-                fprintf(stderr, "warning: skipping special entry '%s'\n",
-                        norm);
+            progress_note(ctx->progress,
+                          "warning: skipping special entry '%s'", norm);
             continue;
         }
-        if (ctx->verbose && !ctx->quiet)
-            fprintf(stderr, "  file  %s\n", rel);
+        if (ctx->verbose)
+            progress_note(ctx->progress, "  file  %s", rel);
         if (write_loose_file(a, entry, &dest, rel, ctx, &written, err) != 0) {
             result = -1;
             break;
         }
         files++;
     }
+    progress_finish(ctx->progress);
     archive_read_free(a);
     if (result == 0 && files == 0) {
         xerr_set(err, "archive contains no extractable regular files");
@@ -699,8 +803,16 @@ int archive_extract(const Candidate *candidate, const ExtractCtx *ctx,
     ArchiveInfo info;
     int rc;
 
-    if (archive_inspect(candidate, &info, err) != 0)
+    progress_note(ctx->progress, "Inspecting archive %s ...", candidate->path);
+    if (archive_inspect(candidate, &info, ctx->progress, err) != 0)
         return -1;
+    if (ctx->verbose && !ctx->quiet) {
+        progress_note(ctx->progress,
+                      "Archive %s contains %zu embedded ISO image(s)%s.",
+                      candidate->path, info.n_iso,
+                      info.n_iso == 0 && info.has_loose
+                          ? " and loose files" : "");
+    }
     if (info.n_iso > 0) {
         rc = extract_archived_isos(candidate, &info, ctx, stats, err);
     } else if (info.has_loose) {

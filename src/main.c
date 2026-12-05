@@ -20,7 +20,7 @@
 #include "ui.h"
 #include "util.h"
 
-#define XU_VERSION "1.0.0"
+#define XU_VERSION "1.0.1"
 #define DEFAULT_MAX_TOTAL (64ull * 1024ull * 1024ull * 1024ull)
 
 typedef struct {
@@ -151,7 +151,7 @@ static int plan_candidate(const Candidate *c, const Options *opt,
     {
         ArchiveInfo info;
         size_t i;
-        int rc = archive_inspect(c, &info, err);
+        int rc = archive_inspect(c, &info, NULL, err);
 
         if (rc != 0) {
             fprintf(stderr, "error: %s: %s\n", c->path, err->msg);
@@ -228,6 +228,7 @@ static int process_iso(const Candidate *c, const ExtractCtx *ctx, Stats *stats,
                        XErr *err)
 {
     char name[XU_MAX_NAME + 1];
+    char sizebuf[32];
     int fd;
     uint64_t size;
     int rc;
@@ -236,8 +237,8 @@ static int process_iso(const Candidate *c, const ExtractCtx *ctx, Stats *stats,
         return -1;
     if (open_iso(c->path, &fd, &size, err) != 0)
         return -1;
-    if (ctx->verbose && !ctx->quiet)
-        fprintf(stderr, "extracting %s -> %s\n", c->path, name);
+    progress_note(ctx->progress, "Extracting %s -> %s (%s) ...", c->path,
+                  name, format_size(size, sizebuf, sizeof(sizebuf)));
     rc = extract_iso_fd(fd, size, name, ctx, err);
     close(fd);
     if (rc == 0)
@@ -248,7 +249,8 @@ static int process_iso(const Candidate *c, const ExtractCtx *ctx, Stats *stats,
 }
 
 static void process_candidates(const CandidateList *list, const bool *selected,
-                               const Options *opt, Stats *stats)
+                               const Options *opt, Progress *progress,
+                               Stats *stats)
 {
     int parent_fd = -1;
     ExtractCtx ctx;
@@ -280,6 +282,7 @@ static void process_candidates(const CandidateList *list, const bool *selected,
     ctx.parent_path = opt->output;
     ctx.temp_dir = opt->temp_dir;
     ctx.existing = opt->existing;
+    ctx.progress = progress;
     ctx.verbose = opt->verbose;
     ctx.quiet = opt->quiet;
     ctx.max_total_bytes = opt->max_total_bytes;
@@ -349,6 +352,7 @@ int main(int argc, char **argv)
     };
     Options opt;
     CandidateList list;
+    Progress progress;
     bool *selected = NULL;
     XErr err;
     int c;
@@ -429,34 +433,46 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    progress_init(&progress, opt.quiet, opt.verbose);
+
     xerr_clear(&err);
     if (optind < argc) {
+        for (i = (size_t)optind; i < (size_t)argc; i++)
+            progress_note(&progress, "Scanning %s ...", argv[i]);
         if (scan_paths(argv + optind, (size_t)(argc - optind), opt.recursive,
                        &list, &err) != 0) {
+            progress_finish(&progress);
             fprintf(stderr, "error: %s\n", err.msg);
             return 2;
         }
     } else {
+        progress_note(&progress, "Scanning . ...");
         if (scan_cwd(opt.recursive, &list, &err) != 0) {
+            progress_finish(&progress);
             fprintf(stderr, "error: %s\n", err.msg);
             return 2;
         }
     }
+    progress_note(&progress, "Scan complete: %zu candidate(s) in %.1fs.",
+                  list.count, progress_elapsed(&progress));
 
     if (list.count == 0) {
         if (!opt.quiet)
             fprintf(stderr, "No Xbox ISO images or supported archives found.\n");
+        progress_finish(&progress);
         candidates_free(&list);
         return 3;
     }
 
     if (opt.list) {
+        progress_finish(&progress);
         list_candidates(&list);
         candidates_free(&list);
         return 0;
     }
     if (opt.dry_run) {
         exit_code = dry_run(&list, &opt);
+        progress_finish(&progress);
         candidates_free(&list);
         return exit_code;
     }
@@ -490,7 +506,12 @@ int main(int argc, char **argv)
 
     {
         Stats stats;
-        process_candidates(&list, selected, &opt, &stats);
+        process_candidates(&list, selected, &opt, &progress, &stats);
+        progress_note(&progress,
+                      "Complete: %u extracted, %u skipped, %u failed in %.1fs.",
+                      stats.ok, stats.skipped, stats.failed,
+                      progress_elapsed(&progress));
+        progress_finish(&progress);
         if (!opt.quiet) {
             printf("Extracted %u game(s), skipped %u, failed %u.\n",
                    stats.ok, stats.skipped, stats.failed);

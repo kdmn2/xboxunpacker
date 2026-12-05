@@ -57,6 +57,35 @@ def tree_files(root):
     return out
 
 
+def find_entry(image, base, sector, size, name):
+    """Find a record in one XDVDFS directory table (fixture traversal)."""
+    with open(image, "rb") as handle:
+        handle.seek(base + sector * fixture.SECTOR)
+        table = handle.read(size)
+    offset = 0
+    seen = set()
+    while offset + 14 <= len(table) and offset not in seen:
+        seen.add(offset)
+        _left, right, entry_sector, entry_size, _attr, nlen = (
+            struct.unpack_from("<HHIIBB", table, offset))
+        if offset + 14 + nlen > len(table):
+            break
+        if table[offset + 14:offset + 14 + nlen] == name.encode():
+            return entry_sector, entry_size, offset
+        if right in (0, 0xFFFF):
+            break
+        offset = right * 4
+    raise AssertionError("directory entry %r not found" % (name,))
+
+
+def root_entry(image, base, name):
+    with open(image, "rb") as handle:
+        handle.seek(base + fixture.VD_OFFSET)
+        vd = handle.read(fixture.SECTOR)
+    root_sector, root_size = struct.unpack_from("<II", vd, 0x14)
+    return find_entry(image, base, root_sector, root_size, name)
+
+
 class CliTest(unittest.TestCase):
     def setUp(self):
         os.makedirs(TMP_ROOT, exist_ok=True)
@@ -82,6 +111,64 @@ class CliTest(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(sorted(os.listdir(out)), ["game-%x" % base])
                 self.assert_tree(os.path.join(out, "game-%x" % base), files)
+
+    def test_all_padding_empty_directory_extracts(self):
+        # Real Xbox discs encode an empty directory as a full sector of 0xFF.
+        # The first field is then the 0xFFFF null pointer; treating it as an
+        # entry produced a 0xFF-filled name and an out-of-image sector.
+        files = {
+            "default.xbe": b"XBEH",
+            "Assets/sound/dialog/orc_1/line.wav": b"dialog line\n",
+        }
+        iso = self.path("game.iso")
+        fixture.build(iso, files,
+                      dirs=["Assets/sound/dialog/dm7"])
+        out = self.path("out")
+        proc = run("-a", "-o", out, iso)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        root = os.path.join(out, "game")
+        self.assert_tree(root, files)
+        empty = os.path.join(root, "Assets/sound/dialog/dm7")
+        self.assertTrue(os.path.isdir(empty))
+        self.assertEqual(os.listdir(empty), [])
+
+    def test_padding_sentinel_ignores_hostile_payload(self):
+        # A padded empty directory must be treated as empty even if the rest
+        # of the sector contains bytes that look like an out-of-range entry.
+        files = {"default.xbe": b"XBEH"}
+        iso = self.path("game.iso")
+        fixture.build(iso, files, dirs=["empty"])
+        sector, size, _offset = root_entry(iso, 0, "empty")
+        self.assertEqual(size, fixture.SECTOR)
+        hostile = struct.pack("<HIIBB", 0, 0x00FFFFFF, 0xFFFFFFFF, 0x10, 255)
+        hostile += b"\xff" * 255
+        fixture.write_patched(iso, 0, sector * fixture.SECTOR + 2, hostile)
+        out = self.path("out")
+        proc = run("-a", "-o", out, iso)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        root = os.path.join(out, "game")
+        self.assert_tree(root, files)
+        self.assertEqual(os.listdir(os.path.join(root, "empty")), [])
+
+    def test_directory_cycle_is_still_rejected(self):
+        files = {
+            "default.xbe": b"XBEH",
+            "loop/child/data.bin": b"cycle\n",
+        }
+        iso = self.path("game.iso")
+        fixture.build(iso, files)
+        loop_sector, loop_size, _offset = root_entry(iso, 0, "loop")
+        _child_sector, _child_size, child_offset = find_entry(
+            iso, 0, loop_sector, loop_size, "child")
+        # Point the child directory back at its parent.
+        fixture.write_patched(iso, 0,
+                              loop_sector * fixture.SECTOR + child_offset + 4,
+                              struct.pack("<I", loop_sector))
+        out = self.path("out")
+        proc = run("-a", "-o", out, iso)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("cycle", proc.stderr)
+        self.assertFalse(os.path.exists(os.path.join(out, "game")))
 
     def test_zip_and_7z_embedded_iso(self):
         files = fixture.sample_files()

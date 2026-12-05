@@ -140,7 +140,10 @@ class _Plan:
                 child_table = self.table_for(key)
                 entries.append((name, self.dir_sector[key],
                                 len(child_table), 0x10))
-        table = _serialize(entries)
+        # XDVDFS empty directories are a full sector of 0xFF padding, not a
+        # zero-length table.  This is what real Xbox discs (and extract-xiso)
+        # use, and it is the case that exposed the padding-as-entry bug.
+        table = _serialize(entries) if entries else b"\xff" * SECTOR
         self._tables[d] = table
         return table
 

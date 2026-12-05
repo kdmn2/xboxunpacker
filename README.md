@@ -8,9 +8,14 @@ The output directory name comes from the **ISO file name only**. The tool does
 not parse XBE metadata or game-title databases, so it never renames a game
 using an internal title. For example, `Halo 2.iso` becomes `Halo 2/`.
 
-> Status: the test suite uses small synthetic XDVDFS images. No retail Xbox or
-> Xbox 360 image has been verified as part of this repository's tests. Try a
-> disposable copy of a real image before relying on the tool for a library.
+> Status: the automated test suite uses small synthetic XDVDFS images. The
+> empty-directory fix in v1.0.2 was also checked by hand against original Xbox
+> discs (Dead or Alive 2 and 007: Agent Under Fire) and an Xbox 360 disc
+> (Need for Speed); for 007: Agent Under Fire every extracted file was compared
+> by SHA-256 against an independent extract-xiso tree. These spot checks are
+> not a compatibility guarantee: other discs, regions, partition layouts,
+> archive variants and compression methods remain unverified. Try a disposable
+> copy of a real image before relying on the tool for a library.
 
 ## Usage
 
@@ -225,6 +230,19 @@ The sanitizer option takes precedence over `XBOXUNPACKER_STATIC`; passing
 | `cli` | Command-line scanning, listing, dry-run, extraction and failure paths using synthetic fixtures. |
 | `ui_pty` | Real PTY smoke tests: no-argument recursive picker, `Space`+`Enter` extraction, `q` cancellation, terminal restoration after `SIGINT`. |
 | `binary_elf` | ELF interpreter/`DT_NEEDED`, `file` and `ldd` checks that the release binary is static. |
+
+### Real-disc verification
+
+The regression tests remain synthetic so they can run anywhere. In addition,
+the v1.0.2 empty-directory fix was checked by hand against these real images:
+
+- Dead or Alive 2 (original Xbox)
+- 007: Agent Under Fire (original Xbox, ZIP-wrapped image); all 318 extracted
+  files matched an independent extract-xiso tree by SHA-256
+- Need for Speed (Xbox 360)
+
+These are spot checks, not an automated compatibility matrix or a promise that
+every disc, region or archive variant works.
 
 ## Third-party software and static glibc
 

@@ -407,6 +407,23 @@ static int walk_dir(WalkState *w, uint32_t sector, uint32_t size,
         xerr_set(err, "XDVDFS directory lies outside the image");
         return -1;
     }
+    /*
+     * XDVDFS represents an empty directory as a full sector of 0xFF padding.
+     * The first field of the first entry is therefore the 0xFFFF null
+     * pointer, which extract-xiso also treats as an empty directory.  Real
+     * Xbox discs contain many of these (for example an empty
+     * Assets/sound/dialog/dm7); parsing the padding as a directory entry
+     * yields a bogus 0xFF-filled name and an out-of-image sector.
+     */
+    if (size >= 2) {
+        uint8_t first[2];
+
+        if (xread_full(w->xdvdfs->fd, first, sizeof(first), table_off, err) !=
+            0)
+            return -1;
+        if (first[0] == 0xFF && first[1] == 0xFF)
+            return 0;
+    }
     if (visited_dir(w, sector)) {
         xerr_set(err, "XDVDFS directory cycle detected at sector %u", sector);
         return -1;

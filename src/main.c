@@ -20,7 +20,7 @@
 #include "ui.h"
 #include "util.h"
 
-#define XU_VERSION "1.0.1"
+#define XU_VERSION "1.0.2"
 #define DEFAULT_MAX_TOTAL (64ull * 1024ull * 1024ull * 1024ull)
 
 typedef struct {

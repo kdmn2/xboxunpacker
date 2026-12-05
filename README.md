@@ -64,7 +64,11 @@ recursively unless `--no-recursive` is used.
 Progress and status messages are written to stderr, so stdout stays clean for
 `--list` and `--dry-run` output. Scanning, inspection, spooling and extraction
 phases report their current state; byte counters and percentages are throttled
-to about one update per second (and update a single line on a terminal).
+to about one update per second (and update a single line on a terminal). When
+an operation has emitted progress, its final update is forced so a successful
+operation ends with a single 100% line; a failed operation never prints a
+completion line. Members whose uncompressed size is not known in advance
+finish with their completed byte count and `(done)` instead of a percentage.
 `--verbose` adds per-file detail, while `--quiet` suppresses all status output.
 
 ### Examples
@@ -117,8 +121,11 @@ directories. It does not use XBE metadata, timestamps or disc title data.
 
 ### Archives
 
-The scanner recognizes `.zip`, `.7z` and `.rar` files by name, and also
-recognizes ZIP, 7z and RAR files with other names by their signatures.
+The scanner recognizes inputs by file name only: `.iso`/`.xiso` disc images
+and `.zip`, `.7z` or `.rar` archives, plus the multipart RAR/ZIP/7z naming
+patterns listed below. Files with other extensions are not offered, even when
+their contents begin with ZIP, 7z, RAR or XDVDFS signature bytes. Explicitly
+naming an unsupported regular file is reported as an error.
 
 - If an archive contains one or more `.iso`/`.xiso` members, each ISO is
   extracted as its own game. Other loose files in that archive are ignored.
@@ -227,7 +234,8 @@ The sanitizer option takes precedence over `XBOXUNPACKER_STATIC`; passing
 
 | Test | What it covers |
 | --- | --- |
-| `cli` | Command-line scanning, listing, dry-run, extraction and failure paths using synthetic fixtures. |
+| `cli` | Command-line scanning, listing, dry-run, extraction, progress completion and failure paths using synthetic fixtures. |
+| `scan` | Input-extension filtering: unsupported files and misleading ZIP/7z/RAR/XDVDFS magic are not offered by `--list` or the picker, and explicit unsupported files fail clearly. |
 | `ui_pty` | Real PTY smoke tests: no-argument recursive picker, `Space`+`Enter` extraction, `q` cancellation, terminal restoration after `SIGINT`. |
 | `binary_elf` | ELF interpreter/`DT_NEEDED`, `file` and `ldd` checks that the release binary is static. |
 

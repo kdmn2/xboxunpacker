@@ -3,12 +3,10 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #define SCAN_MAX_DEPTH 64
 
@@ -526,33 +524,6 @@ static bool is_iso_name(const char *name)
     return str_iendswith(name, ".iso") || str_iendswith(name, ".xiso");
 }
 
-static int sniff_kind(const char *path)
-{
-    unsigned char buf[8];
-    int fd;
-    ssize_t got;
-
-    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0)
-        return 0;
-    got = read(fd, buf, sizeof(buf));
-    close(fd);
-    if (got < 4)
-        return 0;
-    if (buf[0] == 'P' && buf[1] == 'K' &&
-        ((buf[2] == 3 && buf[3] == 4) ||
-         (buf[2] == 5 && buf[3] == 6) ||
-         (buf[2] == 7 && buf[3] == 8)))
-        return 1;
-    if (got >= 6 && buf[0] == 0x37 && buf[1] == 0x7A && buf[2] == 0xBC &&
-        buf[3] == 0xAF && buf[4] == 0x27 && buf[5] == 0x1C)
-        return 2;
-    if (got >= 7 && buf[0] == 'R' && buf[1] == 'a' && buf[2] == 'r' &&
-        buf[3] == '!' && buf[4] == 0x1A && buf[5] == 0x07)
-        return 3;
-    return 0;
-}
-
 static void strip_ext(const char *name, const char *ext, char *out,
                       size_t cap)
 {
@@ -567,7 +538,7 @@ static void strip_ext(const char *name, const char *ext, char *out,
     }
 }
 
-static void classify_one(const char *dir, const char *name,
+static bool classify_one(const char *dir, const char *name,
                          const NameList *names, CandidateList *list)
 {
     char prefix[512];
@@ -576,40 +547,39 @@ static void classify_one(const char *dir, const char *name,
     char letter;
     char *full;
     uint64_t size;
-    int kind;
 
     if (match_part_rar(name, prefix, sizeof(prefix), &num)) {
         build_part_rar_group(dir, prefix, names, list);
-        return;
+        return true;
     }
     if (match_letter_number(name, prefix, sizeof(prefix), &letter, &num)) {
         if (letter == 'r' || letter == 's') {
             build_old_rar_group(dir, prefix, names, list);
-            return;
+            return true;
         }
         if (letter == 'z') {
             build_split_group(dir, prefix, names, list, ".z",
                               "split ZIP archives are not supported", true,
                               CAND_ARCHIVE);
-            return;
+            return true;
         }
     }
     if (match_split_name(name, ".7z.", prefix, sizeof(prefix), &num)) {
         build_split_group(dir, prefix, names, list, ".7z.",
                           "split 7z archives are not supported", true,
                           CAND_ARCHIVE);
-        return;
+        return true;
     }
     if (match_split_name(name, ".zip.", prefix, sizeof(prefix), &num)) {
         build_split_group(dir, prefix, names, list, ".zip.",
                           "split ZIP archives are not supported", true,
                           CAND_ARCHIVE);
-        return;
+        return true;
     }
     if (str_iendswith(name, ".rar")) {
         strip_ext(name, ".rar", stem, sizeof(stem));
         build_old_rar_group(dir, stem, names, list);
-        return;
+        return true;
     }
     if (str_iendswith(name, ".zip")) {
         strip_ext(name, ".zip", stem, sizeof(stem));
@@ -617,7 +587,7 @@ static void classify_one(const char *dir, const char *name,
             build_split_group(dir, stem, names, list, ".z",
                               "split ZIP archives are not supported", true,
                               CAND_ARCHIVE);
-            return;
+            return true;
         }
         full = join_path(dir, name);
         if (full != NULL) {
@@ -625,7 +595,7 @@ static void classify_one(const char *dir, const char *name,
             add_single(list, full, CAND_ARCHIVE, size, true, NULL);
             free(full);
         }
-        return;
+        return true;
     }
     if (str_iendswith(name, ".7z")) {
         strip_ext(name, ".7z", stem, sizeof(stem));
@@ -633,7 +603,7 @@ static void classify_one(const char *dir, const char *name,
             build_split_group(dir, stem, names, list, ".7z.",
                               "split 7z archives are not supported", true,
                               CAND_ARCHIVE);
-            return;
+            return true;
         }
         full = join_path(dir, name);
         if (full != NULL) {
@@ -641,7 +611,7 @@ static void classify_one(const char *dir, const char *name,
             add_single(list, full, CAND_ARCHIVE, size, true, NULL);
             free(full);
         }
-        return;
+        return true;
     }
     if (is_iso_name(name)) {
         full = join_path(dir, name);
@@ -650,17 +620,9 @@ static void classify_one(const char *dir, const char *name,
             add_single(list, full, CAND_ISO, size, true, NULL);
             free(full);
         }
-        return;
+        return true;
     }
-    full = join_path(dir, name);
-    if (full == NULL)
-        return;
-    kind = sniff_kind(full);
-    if (kind != 0) {
-        size = file_size(full);
-        add_single(list, full, CAND_ARCHIVE, size, true, NULL);
-    }
-    free(full);
+    return false;
 }
 
 static void scan_walk_dir(const char *dirpath, unsigned int depth,
@@ -687,7 +649,7 @@ static void scan_walk_dir(const char *dirpath, unsigned int depth,
             continue;
         }
         if (S_ISREG(st.st_mode)) {
-            classify_one(dirpath, names.names[i], &names, list);
+            (void)classify_one(dirpath, names.names[i], &names, list);
         } else if (S_ISDIR(st.st_mode) && recursive) {
             scan_walk_dir(full, depth + 1, recursive, list);
         }
@@ -696,7 +658,7 @@ static void scan_walk_dir(const char *dirpath, unsigned int depth,
     names_free(&names);
 }
 
-static int scan_file_arg(const char *path, CandidateList *list)
+static int scan_file_arg(const char *path, CandidateList *list, XErr *err)
 {
     char *copy = xstrdup(path);
     char *slash = strrchr(copy, '/');
@@ -705,10 +667,11 @@ static int scan_file_arg(const char *path, CandidateList *list)
     NameList names;
     size_t i;
     struct stat st;
+    bool recognized = false;
     int rc = -1;
 
     if (lstat(path, &st) != 0) {
-        xerr_set(NULL, "cannot access '%s': %s", path, strerror(errno));
+        xerr_set(err, "cannot access '%s': %s", path, strerror(errno));
         free(copy);
         return -1;
     }
@@ -735,7 +698,7 @@ static int scan_file_arg(const char *path, CandidateList *list)
     }
     for (i = 0; i < names.count; i++) {
         if (strcmp(names.names[i], base) == 0) {
-            classify_one(dir, base, &names, list);
+            recognized = classify_one(dir, base, &names, list);
             rc = 0;
             break;
         }
@@ -745,10 +708,15 @@ static int scan_file_arg(const char *path, CandidateList *list)
          * directory could not be read. Classify it on its own. */
         names_free(&names);
         names_add(&names, base);
-        classify_one(dir, base, &names, list);
+        recognized = classify_one(dir, base, &names, list);
     }
     names_free(&names);
     free(copy);
+    if (!recognized) {
+        xerr_set(err, "unsupported input file '%s' (expected .iso, .xiso, "
+                      ".zip, .7z or .rar)", path);
+        return -1;
+    }
     return 0;
 }
 
@@ -764,18 +732,20 @@ int scan_paths(char *const *paths, size_t npaths, bool recursive,
         if (lstat(paths[i], &st) != 0) {
             xerr_set(err, "cannot access '%s': %s", paths[i],
                      strerror(errno));
+            candidates_free(out);
             return -1;
         }
         if (S_ISDIR(st.st_mode)) {
             scan_walk_dir(paths[i], 0, recursive, out);
         } else if (S_ISREG(st.st_mode)) {
-            if (scan_file_arg(paths[i], out) != 0) {
-                xerr_set(err, "cannot scan '%s'", paths[i]);
+            if (scan_file_arg(paths[i], out, err) != 0) {
+                candidates_free(out);
                 return -1;
             }
         } else {
             xerr_set(err, "'%s' is not a regular file or directory",
                      paths[i]);
+            candidates_free(out);
             return -1;
         }
     }

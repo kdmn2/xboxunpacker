@@ -93,6 +93,10 @@ add_test(NAME cli
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.py
                  --binary $<TARGET_FILE:xboxunpacker>
                  --mkarchive $<TARGET_FILE:mkarchive>)
+add_test(NAME scan
+         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_scan.py
+                 --binary $<TARGET_FILE:xboxunpacker>
+                 --mkarchive $<TARGET_FILE:mkarchive>)
 add_test(NAME ui_pty
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ui_pty.py
                  --binary $<TARGET_FILE:xboxunpacker>)
@@ -105,5 +109,5 @@ else()
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_binary.py
                      --binary $<TARGET_FILE:xboxunpacker>)
 endif()
-set_tests_properties(cli ui_pty PROPERTIES TIMEOUT 600)
+set_tests_properties(cli scan ui_pty PROPERTIES TIMEOUT 600)
 set_tests_properties(binary_elf PROPERTIES TIMEOUT 120)

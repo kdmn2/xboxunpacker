@@ -53,8 +53,10 @@ typedef struct {
     bool verbose;
     bool tty;
     bool line_active;
+    bool op_active;
     double started;
     double last_tick;
+    double interval;
 } Progress;
 
 void progress_init(Progress *progress, bool quiet, bool verbose);
@@ -68,12 +70,28 @@ void progress_tick(Progress *progress, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)))
 #endif
     ;
-/* Like progress_tick(), but ignores the one-second throttle. */
+/* Like progress_tick(), but ignores the throttle interval. */
 void progress_tick_now(Progress *progress, const char *fmt, ...)
 #if defined(__GNUC__)
     __attribute__((format(printf, 2, 3)))
 #endif
     ;
+/*
+ * Track one file or phase so its final state can be reported reliably.
+ *
+ * progress_op_begin() starts tracking.  progress_tick()/progress_tick_now()
+ * mark the operation as having shown progress.  progress_op_complete() emits
+ * a forced final line; when always is false it does so only if a tick was
+ * shown, which avoids per-file spam for files that never displayed progress.
+ * progress_op_abort() forgets the operation without printing a completion.
+ */
+void progress_op_begin(Progress *progress);
+void progress_op_complete(Progress *progress, bool always, const char *fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 3, 4)))
+#endif
+    ;
+void progress_op_abort(Progress *progress);
 void progress_finish(Progress *progress);
 double progress_elapsed(const Progress *progress);
 

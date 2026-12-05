@@ -36,44 +36,60 @@ static int write_file(IsoWriteCtx *w, const XdvdfsItem *item, XErr *err)
     }
     if (dest_create_file(w->dest, item->path, &fd, err) != 0)
         return -1;
+    progress_op_begin(w->ctx->progress);
     while (left > 0) {
         size_t want = left > XU_IO_BUFFER ? XU_IO_BUFFER : (size_t)left;
         if (xread_full(w->image_fd, w->buffer, want, offset, err) != 0)
-            goto done;
+            goto fail;
         if (xwrite_full(fd, w->buffer, want, err) != 0)
-            goto done;
+            goto fail;
         offset += want;
         left -= want;
         file_done += want;
         w->written += want;
-        {
+        if (file_done < item->size) {
             char got[32];
+            char total[32];
+            unsigned int pct = (unsigned int)
+                (((double)file_done * 100.0) / (double)item->size);
 
-            if (item->size > 0) {
-                char total[32];
-                unsigned int pct = (unsigned int)
-                    (((double)file_done * 100.0) / (double)item->size);
-
-                if (pct > 100)
-                    pct = 100;
-                progress_tick(w->ctx->progress,
-                              "Extracting %s/%s: %s / %s (%u%%)",
-                              w->dest_name, item->path,
-                              format_size(file_done, got, sizeof(got)),
-                              format_size(item->size, total, sizeof(total)),
-                              pct);
-            } else {
-                progress_tick(w->ctx->progress, "Extracting %s/%s: %s",
-                              w->dest_name, item->path,
-                              format_size(file_done, got, sizeof(got)));
-            }
+            if (pct > 100)
+                pct = 100;
+            progress_tick(w->ctx->progress,
+                          "Extracting %s/%s: %s / %s (%u%%)",
+                          w->dest_name, item->path,
+                          format_size(file_done, got, sizeof(got)),
+                          format_size(item->size, total, sizeof(total)),
+                          pct);
         }
         if (g_interrupted) {
             xerr_set(err, "interrupted");
-            goto done;
+            goto fail;
+        }
+    }
+    {
+        char got[32];
+
+        if (item->size == 0) {
+            progress_op_complete(w->ctx->progress, w->ctx->verbose,
+                                 "Extracting %s/%s: %s (100%%)",
+                                 w->dest_name, item->path,
+                                 format_size(file_done, got, sizeof(got)));
+        } else {
+            char total[32];
+
+            progress_op_complete(w->ctx->progress, w->ctx->verbose,
+                                 "Extracting %s/%s: %s / %s (100%%)",
+                                 w->dest_name, item->path,
+                                 format_size(file_done, got, sizeof(got)),
+                                 format_size(item->size, total,
+                                             sizeof(total)));
         }
     }
     rc = 0;
+    goto done;
+fail:
+    progress_op_abort(w->ctx->progress);
 done:
     dest_finish_file(fd);
     return rc;

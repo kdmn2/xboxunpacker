@@ -8,6 +8,7 @@ archiver is required.
 
 import argparse
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -20,10 +21,20 @@ import xdvdfs_fixture as fixture  # noqa: E402
 
 BINARY = None
 MKARCHIVE = None
-TMP_ROOT = "/tmp/opencode"
+TMP_ROOT = os.environ.get("XU_TEST_TMP_ROOT", "/tmp/opencode")
+# CIFS mounts such as /mnt/galaxy/temp do not support symlinks, so the one
+# symlink-specific test always uses a small local disposable directory.
+LOCAL_TMP_ROOT = "/tmp/opencode"
+
+# Shorten the progress throttle so intermediate ticks are observable without
+# making the test wait for real time to pass.
+PROGRESS_ENV = {"XU_PROGRESS_INTERVAL_MS": "0"}
 
 
-def run(*args, cwd=None):
+def run(*args, cwd=None, env=None):
+    run_env = os.environ.copy()
+    if env:
+        run_env.update(env)
     proc = subprocess.run(
         [BINARY, *args],
         cwd=cwd,
@@ -31,6 +42,7 @@ def run(*args, cwd=None):
         stderr=subprocess.PIPE,
         text=True,
         timeout=120,
+        env=run_env,
     )
     return proc
 
@@ -283,6 +295,13 @@ class CliTest(unittest.TestCase):
         self.assertEqual(os.listdir(out), [])
 
     def test_preexisting_symlink_output_is_rejected(self):
+        # Keep this on a local filesystem; TMP_ROOT may be CIFS, which cannot
+        # create the symlink this test needs.
+        os.makedirs(LOCAL_TMP_ROOT, exist_ok=True)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tmp = tempfile.mkdtemp(prefix="xu-cli-symlink-",
+                                    dir=LOCAL_TMP_ROOT)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         iso = self.path("game.iso")
         fixture.build(iso, {"default.xbe": b"NEW"})
         out = self.path("out")
@@ -339,6 +358,117 @@ class CliTest(unittest.TestCase):
         self.assertIn("Inspecting archive", proc.stderr)
         self.assertIn("Spooling", proc.stderr)
         self.assertIn("%", proc.stderr)
+
+    def test_progress_direct_iso_final_line_is_100(self):
+        payload = b"D" * (3 * 1024 * 1024 + 123)
+        iso = self.path("big.iso")
+        fixture.build(iso, {"big.bin": payload})
+        out = self.path("out")
+        proc = run("-a", "-o", out, iso, env=PROGRESS_ENV)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [line for line in proc.stderr.splitlines()
+                 if "Extracting big/big.bin:" in line]
+        self.assertTrue(lines, proc.stderr)
+        self.assertIn("(100%)", lines[-1], proc.stderr)
+        percentages = [int(match.group(1)) for line in lines
+                       for match in [re.search(r"\((\d+)%\)", line)]
+                       if match]
+        self.assertTrue(any(pct < 100 for pct in percentages), lines)
+        self.assertTrue(os.path.isfile(os.path.join(out, "big", "big.bin")))
+
+    def test_progress_loose_archive_final_line_is_100(self):
+        payload = b"L" * (3 * 1024 * 1024 + 9)
+        source = self.path("big.bin")
+        with open(source, "wb") as handle:
+            handle.write(payload)
+        archive = self.path("loose.zip")
+        mkarchive("zip", archive, [("big.bin", source)])
+        out = self.path("out")
+        proc = run("-a", "-o", out, archive, env=PROGRESS_ENV)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [line for line in proc.stderr.splitlines()
+                 if "Extracting big.bin:" in line]
+        self.assertTrue(lines, proc.stderr)
+        self.assertIn("(100%)", lines[-1], proc.stderr)
+        percentages = [int(match.group(1)) for line in lines
+                       for match in [re.search(r"\((\d+)%\)", line)]
+                       if match]
+        self.assertTrue(any(pct < 100 for pct in percentages), lines)
+
+    def test_progress_quiet_never_emits_completion(self):
+        payload = b"Q" * (3 * 1024 * 1024)
+        iso = self.path("quiet.iso")
+        fixture.build(iso, {"big.bin": payload})
+        out = self.path("out")
+        proc = run("-a", "-q", "-o", out, iso, env=PROGRESS_ENV)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertTrue(os.path.isfile(os.path.join(out, "quiet", "big.bin")))
+
+    def test_progress_failure_never_reports_100(self):
+        payload = b"F" * (3 * 1024 * 1024)
+        source = self.path("big.bin")
+        with open(source, "wb") as handle:
+            handle.write(payload)
+        archive = self.path("fail.zip")
+        mkarchive("zip", archive, [("big.bin", source)])
+        out = self.path("out")
+        proc = run("-a", "-o", out, "--max-total-bytes", "1M", archive,
+                   env=PROGRESS_ENV)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        lines = [line for line in proc.stderr.splitlines()
+                 if "Extracting big.bin:" in line]
+        self.assertTrue(lines, proc.stderr)
+        self.assertNotIn("(100%)", proc.stderr)
+        self.assertFalse(os.path.exists(os.path.join(out, "fail")))
+
+    def test_progress_zero_size_direct_completion_is_meaningful(self):
+        iso = self.path("zero.iso")
+        fixture.build(iso, {"empty.dat": b""})
+        out = self.path("out")
+        proc = run("-a", "-v", "-o", out, iso, env=PROGRESS_ENV)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [line for line in proc.stderr.splitlines()
+                 if "Extracting zero/empty.dat:" in line]
+        self.assertTrue(lines, proc.stderr)
+        self.assertIn("0 B (100%)", lines[-1])
+        self.assertNotIn("nan", lines[-1].lower())
+        self.assertNotIn("inf", lines[-1].lower())
+        self.assertEqual(
+            os.path.getsize(os.path.join(out, "zero", "empty.dat")), 0)
+
+    def test_progress_zero_size_loose_completion_is_meaningful(self):
+        source = self.path("empty.dat")
+        with open(source, "wb"):
+            pass
+        archive = self.path("zero.zip")
+        mkarchive("zip", archive, [("empty.dat", source)])
+        out = self.path("out")
+        proc = run("-a", "-v", "-o", out, archive, env=PROGRESS_ENV)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [line for line in proc.stderr.splitlines()
+                 if "Extracting empty.dat:" in line]
+        self.assertTrue(lines, proc.stderr)
+        self.assertIn("0 B (100%)", lines[-1])
+        self.assertEqual(
+            os.path.getsize(os.path.join(out, "zero", "empty.dat")), 0)
+
+    def test_progress_spool_100_line_is_not_duplicated(self):
+        fake = self.path("fake.iso")
+        with open(fake, "wb") as handle:
+            handle.write(b"\x00" * 1024)
+        archive = self.path("fake.zip")
+        mkarchive("zip", archive, [("fake.iso", fake)])
+        out = self.path("out")
+        proc = run("-a", "-o", out, archive, env=PROGRESS_ENV)
+        # The member is not a valid XDVDFS image, so extraction fails, but the
+        # spool phase itself still completes and must report 100% exactly once.
+        self.assertNotEqual(proc.returncode, 0)
+        lines = [line for line in proc.stderr.splitlines()
+                 if line.startswith("Spooling fake.iso:")]
+        self.assertTrue(lines, proc.stderr)
+        completions = [line for line in lines if "(100%)" in line]
+        self.assertEqual(len(completions), 1, lines)
 
     def test_progress_quiet_and_list_stdout_is_clean(self):
         iso = self.path("game.iso")

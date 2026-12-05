@@ -357,13 +357,16 @@ static int spool_entry(struct archive *a, struct archive_entry *entry,
     bool limit_set = limit != 0;
     la_int64_t declared = archive_entry_size(entry);
     bool size_set = archive_entry_size_is_set(entry);
+    bool size_known = size_set && declared >= 0;
+    uint64_t total = size_known ? (uint64_t)declared : 0;
     bool first_tick = true;
 
-    if (size_set && declared > 0 &&
-        check_free_space(dir, (uint64_t)declared, err) != 0)
+    if (size_known && total > 0 &&
+        check_free_space(dir, total, err) != 0)
         return -1;
     if (make_temp_fd(dir, &fd, err) != 0)
         return -1;
+    progress_op_begin(ctx->progress);
 
     for (;;) {
         const void *buf = NULL;
@@ -375,15 +378,11 @@ static int spool_entry(struct archive *a, struct archive_entry *entry,
             break;
         if (rc != ARCHIVE_OK) {
             set_archive_error(err, a, "cannot read ISO member data");
-            progress_finish(ctx->progress);
-            close(fd);
-            return -1;
+            goto fail;
         }
         if (offset < 0) {
             xerr_set(err, "archive member has a negative data offset");
-            progress_finish(ctx->progress);
-            close(fd);
-            return -1;
+            goto fail;
         }
         if (len == 0)
             continue;
@@ -391,24 +390,25 @@ static int spool_entry(struct archive *a, struct archive_entry *entry,
             ((uint64_t)offset > limit ||
              (uint64_t)len > limit - (uint64_t)offset)) {
             xerr_set(err, "embedded ISO exceeds the configured size limit");
-            progress_finish(ctx->progress);
-            close(fd);
-            return -1;
+            goto fail;
         }
-        if (xpwrite_full(fd, buf, len, (uint64_t)offset, err) != 0) {
-            progress_finish(ctx->progress);
-            close(fd);
-            return -1;
-        }
+        if (xpwrite_full(fd, buf, len, (uint64_t)offset, err) != 0)
+            goto fail;
         if ((uint64_t)offset + len > max_end)
             max_end = (uint64_t)offset + len;
-        {
+        /*
+         * Never report 100% from the loop.  The final line is emitted once,
+         * after the data has been fully read and validated, so the last
+         * visible update is always the actual completed byte count.
+         */
+        if (!(size_known && max_end >= total)) {
             char got[32];
-            char total[32];
 
-            if (declared > 0) {
+            if (size_known) {
+                char totalbuf[32];
                 unsigned int pct = (unsigned int)
-                    (((double)max_end * 100.0) / (double)declared);
+                    (((double)max_end * 100.0) / (double)total);
+
                 if (pct > 100)
                     pct = 100;
                 if (first_tick) {
@@ -416,15 +416,15 @@ static int spool_entry(struct archive *a, struct archive_entry *entry,
                                       "Spooling %s: %s / %s (%u%%)",
                                       member_path,
                                       format_size(max_end, got, sizeof(got)),
-                                      format_size((uint64_t)declared, total,
-                                                  sizeof(total)),
+                                      format_size(total, totalbuf,
+                                                  sizeof(totalbuf)),
                                       pct);
                 } else {
                     progress_tick(ctx->progress,
                                   "Spooling %s: %s / %s (%u%%)", member_path,
                                   format_size(max_end, got, sizeof(got)),
-                                  format_size((uint64_t)declared, total,
-                                              sizeof(total)),
+                                  format_size(total, totalbuf,
+                                              sizeof(totalbuf)),
                                   pct);
                 }
             } else if (first_tick) {
@@ -439,38 +439,49 @@ static int spool_entry(struct archive *a, struct archive_entry *entry,
         }
         if (g_interrupted) {
             xerr_set(err, "interrupted");
-            progress_finish(ctx->progress);
-            close(fd);
-            return -1;
+            goto fail;
         }
     }
-    if (size_set && declared >= 0 && max_end != (uint64_t)declared) {
+    if (size_known && max_end != total) {
         xerr_set(err, "archive member is truncated (expected %lld bytes, got "
                       "%llu)",
                  (long long)declared, (unsigned long long)max_end);
-        progress_finish(ctx->progress);
-        close(fd);
-        return -1;
+        goto fail;
     }
     if (ftruncate(fd, (off_t)max_end) != 0) {
         xerr_set(err, "cannot finalize temporary ISO: %s", strerror(errno));
-        progress_finish(ctx->progress);
-        close(fd);
-        return -1;
+        goto fail;
     }
-    if (declared > 0) {
+    {
         char got[32];
-        char total[32];
 
-        progress_tick_now(ctx->progress, "Spooling %s: %s / %s (100%%)",
-                          member_path, format_size(max_end, got, sizeof(got)),
-                          format_size((uint64_t)declared, total,
-                                      sizeof(total)));
+        if (size_known && total == 0) {
+            progress_op_complete(ctx->progress, true,
+                                 "Spooling %s: %s (100%%)", member_path,
+                                 format_size(max_end, got, sizeof(got)));
+        } else if (size_known) {
+            char totalbuf[32];
+
+            progress_op_complete(ctx->progress, true,
+                                 "Spooling %s: %s / %s (100%%)", member_path,
+                                 format_size(max_end, got, sizeof(got)),
+                                 format_size(total, totalbuf,
+                                             sizeof(totalbuf)));
+        } else {
+            progress_op_complete(ctx->progress, true,
+                                 "Spooling %s: %s (done)", member_path,
+                                 format_size(max_end, got, sizeof(got)));
+        }
     }
     progress_finish(ctx->progress);
     *fd_out = fd;
     *size_out = max_end;
     return 0;
+fail:
+    progress_op_abort(ctx->progress);
+    progress_finish(ctx->progress);
+    close(fd);
+    return -1;
 }
 
 static int extract_archived_isos(const Candidate *candidate,
@@ -594,9 +605,12 @@ static int write_loose_file(struct archive *a, struct archive_entry *entry,
     uint64_t max_end = 0;
     la_int64_t declared = archive_entry_size(entry);
     bool size_set = archive_entry_size_is_set(entry);
+    bool size_known = size_set && declared >= 0;
+    uint64_t total = size_known ? (uint64_t)declared : 0;
 
     if (dest_create_file(dest, path, &fd, err) != 0)
         return -1;
+    progress_op_begin(ctx->progress);
     for (;;) {
         const void *buf = NULL;
         size_t len = 0;
@@ -607,15 +621,11 @@ static int write_loose_file(struct archive *a, struct archive_entry *entry,
             break;
         if (rc != ARCHIVE_OK) {
             set_archive_error(err, a, "cannot read archive file data");
-            progress_finish(ctx->progress);
-            dest_finish_file(fd);
-            return -1;
+            goto fail;
         }
         if (offset < 0) {
             xerr_set(err, "archive file has a negative data offset");
-            progress_finish(ctx->progress);
-            dest_finish_file(fd);
-            return -1;
+            goto fail;
         }
         if (len == 0)
             continue;
@@ -625,32 +635,31 @@ static int write_loose_file(struct archive *a, struct archive_entry *entry,
              (uint64_t)len >
                  ctx->max_total_bytes - *written - (uint64_t)offset)) {
             xerr_set(err, "extracted data exceeds the configured size limit");
-            progress_finish(ctx->progress);
-            dest_finish_file(fd);
-            return -1;
+            goto fail;
         }
-        if (xpwrite_full(fd, buf, len, (uint64_t)offset, err) != 0) {
-            progress_finish(ctx->progress);
-            dest_finish_file(fd);
-            return -1;
-        }
+        if (xpwrite_full(fd, buf, len, (uint64_t)offset, err) != 0)
+            goto fail;
         if ((uint64_t)offset + len > max_end)
             max_end = (uint64_t)offset + len;
-        {
+        /*
+         * Keep the final 100% line out of the loop so it is emitted exactly
+         * once, after the data has been validated.
+         */
+        if (!(size_known && max_end >= total)) {
             char got[32];
 
-            if (declared > 0) {
-                char total[32];
+            if (size_known) {
+                char totalbuf[32];
                 unsigned int pct = (unsigned int)
-                    (((double)max_end * 100.0) / (double)declared);
+                    (((double)max_end * 100.0) / (double)total);
 
                 if (pct > 100)
                     pct = 100;
                 progress_tick(ctx->progress,
                               "Extracting %s: %s / %s (%u%%)", path,
                               format_size(max_end, got, sizeof(got)),
-                              format_size((uint64_t)declared, total,
-                                          sizeof(total)), pct);
+                              format_size(total, totalbuf, sizeof(totalbuf)),
+                              pct);
             } else {
                 progress_tick(ctx->progress, "Extracting %s: %s", path,
                               format_size(max_end, got, sizeof(got)));
@@ -658,31 +667,48 @@ static int write_loose_file(struct archive *a, struct archive_entry *entry,
         }
         if (g_interrupted) {
             xerr_set(err, "interrupted");
-            progress_finish(ctx->progress);
-            dest_finish_file(fd);
-            return -1;
+            goto fail;
         }
     }
-    if (size_set && declared >= 0) {
-        if (max_end != (uint64_t)declared) {
-            xerr_set(err, "archive member is truncated (expected %lld bytes, "
-                          "got %llu)",
-                     (long long)declared, (unsigned long long)max_end);
-            progress_finish(ctx->progress);
-            dest_finish_file(fd);
-            return -1;
-        }
-        max_end = (uint64_t)declared;
+    if (size_known && max_end != total) {
+        xerr_set(err, "archive member is truncated (expected %lld bytes, "
+                      "got %llu)",
+                 (long long)declared, (unsigned long long)max_end);
+        goto fail;
     }
     if (ftruncate(fd, (off_t)max_end) != 0) {
         xerr_set(err, "cannot finalize extracted file: %s", strerror(errno));
-        progress_finish(ctx->progress);
-        dest_finish_file(fd);
-        return -1;
+        goto fail;
     }
     dest_finish_file(fd);
     *written += max_end;
+    {
+        char got[32];
+
+        if (size_known && total == 0) {
+            progress_op_complete(ctx->progress, ctx->verbose,
+                                 "Extracting %s: %s (100%%)", path,
+                                 format_size(max_end, got, sizeof(got)));
+        } else if (size_known) {
+            char totalbuf[32];
+
+            progress_op_complete(ctx->progress, ctx->verbose,
+                                 "Extracting %s: %s / %s (100%%)", path,
+                                 format_size(max_end, got, sizeof(got)),
+                                 format_size(total, totalbuf,
+                                             sizeof(totalbuf)));
+        } else {
+            progress_op_complete(ctx->progress, ctx->verbose,
+                                 "Extracting %s: %s (done)", path,
+                                 format_size(max_end, got, sizeof(got)));
+        }
+    }
     return 0;
+fail:
+    progress_op_abort(ctx->progress);
+    progress_finish(ctx->progress);
+    dest_finish_file(fd);
+    return -1;
 }
 
 static int extract_loose(const Candidate *candidate, const ArchiveInfo *info,

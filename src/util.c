@@ -197,7 +197,7 @@ static void progress_vemit(Progress *progress, bool force, const char *fmt,
     if (progress == NULL || !progress->enabled)
         return;
     now = progress_now();
-    if (!force && now - progress->last_tick < 1.0)
+    if (!force && now - progress->last_tick < progress->interval)
         return;
     progress->last_tick = now;
     (void)vsnprintf(line, sizeof(line), fmt, ap);
@@ -208,11 +208,13 @@ static void progress_vemit(Progress *progress, bool force, const char *fmt,
     } else {
         (void)fprintf(stderr, "%s\n", line);
     }
+    progress->op_active = true;
     (void)fflush(stderr);
 }
 
 void progress_init(Progress *progress, bool quiet, bool verbose)
 {
+    const char *interval_env;
     double now = progress_now();
 
     memset(progress, 0, sizeof(*progress));
@@ -221,6 +223,20 @@ void progress_init(Progress *progress, bool quiet, bool verbose)
     progress->tty = isatty(STDERR_FILENO) != 0;
     progress->started = now;
     progress->last_tick = now;
+    progress->interval = 1.0;
+    /*
+     * Tests set XU_PROGRESS_INTERVAL_MS to observe intermediate ticks without
+     * waiting for the normal one-second throttle.  This is not a user-facing
+     * option and is ignored when it is not a valid non-negative integer.
+     */
+    interval_env = getenv("XU_PROGRESS_INTERVAL_MS");
+    if (interval_env != NULL && interval_env[0] != '\0') {
+        char *end = NULL;
+        long ms = strtol(interval_env, &end, 10);
+
+        if (end != interval_env && *end == '\0' && ms >= 0 && ms <= 3600000)
+            progress->interval = (double)ms / 1000.0;
+    }
 }
 
 void progress_note(Progress *progress, const char *fmt, ...)
@@ -262,6 +278,32 @@ void progress_tick_now(Progress *progress, const char *fmt, ...)
     va_end(ap);
 }
 
+void progress_op_begin(Progress *progress)
+{
+    if (progress != NULL)
+        progress->op_active = false;
+}
+
+void progress_op_complete(Progress *progress, bool always, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (progress == NULL || !progress->enabled)
+        return;
+    if (!always && !progress->op_active)
+        return;
+    va_start(ap, fmt);
+    progress_vemit(progress, true, fmt, ap);
+    va_end(ap);
+    progress->op_active = false;
+}
+
+void progress_op_abort(Progress *progress)
+{
+    if (progress != NULL)
+        progress->op_active = false;
+}
+
 void progress_finish(Progress *progress)
 {
     if (progress == NULL || !progress->enabled)
@@ -271,6 +313,7 @@ void progress_finish(Progress *progress)
         progress->line_active = false;
         (void)fflush(stderr);
     }
+    progress->op_active = false;
 }
 
 double progress_elapsed(const Progress *progress)

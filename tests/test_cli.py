@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Integration tests for the xboxunpacker command-line interface.
+
+Each test builds tiny synthetic XDVDFS images and archives with the bundled
+helpers, runs the real binary, and inspects the resulting tree.  No external
+archiver is required.
+"""
+
+import argparse
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import xdvdfs_fixture as fixture  # noqa: E402
+
+BINARY = None
+MKARCHIVE = None
+TMP_ROOT = "/tmp/opencode"
+
+
+def run(*args, cwd=None):
+    proc = subprocess.run(
+        [BINARY, *args],
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=120,
+    )
+    return proc
+
+
+def mkarchive(fmt, output, members):
+    """members: list of (member_path, source_file)."""
+    args = [MKARCHIVE, fmt, output]
+    for name, path in members:
+        args.extend([name, path])
+    proc = subprocess.run(args, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, timeout=120)
+    if proc.returncode != 0:
+        raise AssertionError("mkarchive failed: %s" % proc.stderr)
+
+
+def tree_files(root):
+    out = {}
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root)
+            with open(full, "rb") as handle:
+                out[rel] = handle.read()
+    return out
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        os.makedirs(TMP_ROOT, exist_ok=True)
+        self.tmp = tempfile.mkdtemp(prefix="xu-cli-", dir=TMP_ROOT)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def path(self, *parts):
+        return os.path.join(self.tmp, *parts)
+
+    def assert_tree(self, root, expected):
+        self.assertEqual(tree_files(root), expected)
+
+    def test_iso_standard_bases_extract_exact_bytes(self):
+        files = fixture.sample_files()
+        for base in fixture.STANDARD_BASES:
+            with self.subTest(base=hex(base)):
+                iso = self.path("game-%x.iso" % base)
+                fixture.build(iso, files, base=base)
+                out = self.path("out-%x" % base)
+                proc = run("-a", "-o", out, iso)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(sorted(os.listdir(out)), ["game-%x" % base])
+                self.assert_tree(os.path.join(out, "game-%x" % base), files)
+
+    def test_zip_and_7z_embedded_iso(self):
+        files = fixture.sample_files()
+        iso = self.path("game.iso")
+        fixture.build(iso, files)
+        for fmt in ("zip", "7z"):
+            with self.subTest(fmt=fmt):
+                archive = self.path("game.%s" % fmt)
+                mkarchive(fmt, archive, [("discs/game.iso", iso)])
+                out = self.path("out-%s" % fmt)
+                proc = run("-a", "-o", out, archive)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(os.listdir(out), ["game"])
+                self.assert_tree(os.path.join(out, "game"), files)
+
+    def test_multiple_inner_isos_get_distinct_folder_names(self):
+        one = {"default.xbe": b"ONE"}
+        two = {"default.xbe": b"TWO"}
+        iso_one = self.path("one.iso")
+        iso_two = self.path("two.iso")
+        fixture.build(iso_one, one)
+        fixture.build(iso_two, two)
+        archive = self.path("multi.zip")
+        mkarchive("zip", archive, [
+            ("alpha/alpha game.iso", iso_one),
+            ("beta/nested/other.iso", iso_two),
+        ])
+        out = self.path("out")
+        proc = run("-a", "-o", out, archive)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(sorted(os.listdir(out)),
+                         ["alpha game", "other"])
+        self.assert_tree(os.path.join(out, "alpha game"), one)
+        self.assert_tree(os.path.join(out, "other"), two)
+
+    def test_existing_policies_error_skip_suffix(self):
+        files = {"default.xbe": b"NEW"}
+        iso = self.path("game.iso")
+        fixture.build(iso, files)
+        out = self.path("out")
+        os.makedirs(os.path.join(out, "game"))
+        with open(os.path.join(out, "game", "marker"), "wb") as handle:
+            handle.write(b"old")
+
+        proc = run("-a", "-o", out, iso)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("already exists", proc.stderr)
+        self.assertEqual(os.listdir(os.path.join(out, "game")), ["marker"])
+
+        proc = run("-a", "-o", out, "--existing", "skip", iso)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("skipped 1", proc.stdout)
+        self.assertEqual(os.listdir(os.path.join(out, "game")), ["marker"])
+
+        proc = run("-a", "-o", out, "--existing", "suffix", iso)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(out, "game (2)",
+                                                   "default.xbe")))
+        self.assertEqual(os.listdir(os.path.join(out, "game")), ["marker"])
+
+    def test_recursive_list_and_dry_run(self):
+        files = {"default.xbe": b"X"}
+        nested = self.path("root", "sub")
+        os.makedirs(nested)
+        iso = os.path.join(nested, "game.iso")
+        fixture.build(iso, files)
+
+        proc = run("--list", self.path("root"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("game.iso", proc.stdout)
+        self.assertIn("[ISO]", proc.stdout)
+
+        proc = run("--list", "--no-recursive", self.path("root"))
+        self.assertEqual(proc.returncode, 3)
+
+        out = self.path("dry-out")
+        proc = run("--dry-run", "-o", out, iso)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(os.path.join(out, "game"), proc.stdout)
+        self.assertFalse(os.path.exists(out),
+                         "dry run must not create or write output")
+
+    def test_malformed_closing_magic_and_out_of_bounds(self):
+        iso = self.path("bad.iso")
+        fixture.build(iso, {"default.xbe": b"X"}, closing=False)
+        out = self.path("out-bad")
+        proc = run("-a", "-o", out, iso)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(out, "bad")))
+
+        iso2 = self.path("oob.iso")
+        fixture.build(iso2, {"default.xbe": b"X"})
+        # Point the root directory table far beyond the end of the image.
+        fixture.write_patched(iso2, 0, 0x10000 + 0x14,
+                              struct.pack("<I", 0x00FFFFFF))
+        out2 = self.path("out-oob")
+        proc = run("-a", "-o", out2, iso2)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(out2, "oob")))
+
+    def test_zip_traversal_is_rejected(self):
+        iso = self.path("evil.iso")
+        fixture.build(iso, {"default.xbe": b"EVIL"})
+        archive = self.path("evil.zip")
+        mkarchive("zip", archive, [("../evil.iso", iso)])
+        out = self.path("out")
+        os.makedirs(out)
+        proc = run("-a", "-o", out, archive)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(os.path.exists(self.path("evil")))
+        self.assertFalse(os.path.exists(os.path.join(out, "evil")))
+        self.assertEqual(os.listdir(out), [])
+
+    def test_preexisting_symlink_output_is_rejected(self):
+        iso = self.path("game.iso")
+        fixture.build(iso, {"default.xbe": b"NEW"})
+        out = self.path("out")
+        target = self.path("target")
+        os.makedirs(out)
+        os.makedirs(target)
+        os.symlink(target, os.path.join(out, "game"))
+
+        proc = run("-a", "-o", out, iso)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(os.listdir(target), [])
+        self.assertTrue(os.path.islink(os.path.join(out, "game")))
+
+        proc = run("-a", "-o", out, "--existing", "suffix", iso)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(os.listdir(target), [],
+                         "suffix policy must not follow the symlink")
+        self.assertTrue(os.path.isdir(os.path.join(out, "game (2)")))
+
+    def test_max_total_bytes_zero_disables_limit_for_archives(self):
+        files = {"default.xbe": b"X" * 4096}
+        iso = self.path("game.iso")
+        fixture.build(iso, files)
+        archive = self.path("game.zip")
+        mkarchive("zip", archive, [("game.iso", iso)])
+        out = self.path("out")
+        proc = run("-a", "-o", out, "--max-total-bytes", "0", archive)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assert_tree(os.path.join(out, "game"), files)
+
+    def test_skip_plus_failure_returns_nonzero(self):
+        good = self.path("good.iso")
+        bad = self.path("bad.iso")
+        fixture.build(good, {"default.xbe": b"GOOD"})
+        fixture.build(bad, {"default.xbe": b"BAD"}, closing=False)
+        out = self.path("out")
+        os.makedirs(os.path.join(out, "good"))
+        proc = run("-a", "-o", out, "--existing", "skip", good, bad)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("skipped 1", proc.stdout)
+        self.assertIn("failed 1", proc.stdout)
+        self.assertEqual(os.listdir(os.path.join(out, "good")), [])
+
+
+def main():
+    global BINARY, MKARCHIVE
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", required=True)
+    parser.add_argument("--mkarchive", required=True)
+    args, rest = parser.parse_known_args()
+    BINARY = os.path.abspath(args.binary)
+    MKARCHIVE = os.path.abspath(args.mkarchive)
+    unittest.main(argv=[sys.argv[0]] + rest, verbosity=2)
+
+
+if __name__ == "__main__":
+    main()

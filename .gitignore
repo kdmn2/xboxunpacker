@@ -1,0 +1,25 @@
+# Root build directories (anchored: third_party/libarchive/build/ is vendored source)
+/build/
+/build-asan/
+/build-*/
+
+# Python caches and bytecode
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+*~
+
+# Local media / disc images (never commit user data)
+/*.iso
+/*.xiso
+/*.img
+
+# OS / editor cruft
+.DS_Store
+.idea/
+.vscode/
